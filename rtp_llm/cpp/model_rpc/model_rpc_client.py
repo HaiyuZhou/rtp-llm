@@ -810,6 +810,7 @@ def trans_input(input_py: GenerateInput):
         input_py.generate_config.force_disable_sp_run
     )
     generate_config_pb.force_sp_accept = input_py.generate_config.force_sp_accept
+    trans_option(generate_config_pb, input_py.generate_config, "force_reuse_length")
     generate_config_pb.repetition_penalty = input_py.generate_config.repetition_penalty
     generate_config_pb.presence_penalty = input_py.generate_config.presence_penalty
     generate_config_pb.frequency_penalty = input_py.generate_config.frequency_penalty

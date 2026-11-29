@@ -18,6 +18,8 @@
 #include <sstream>
 #include <unordered_set>
 
+#include "autil/EnvUtil.h"
+
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
@@ -338,6 +340,9 @@ bool KVCacheManager::init() {
         RTP_LLM_LOG_INFO("use raw device malloc KV cache block-pool backing");
         coordinator_manager_->setUseDeviceMallocBlockPool(true);
     }
+    if (runtime_config_.use_batch_decode_scheduler && autil::EnvUtil::getEnv("PERF_TEST", false)) {
+        coordinator_manager_->setRandomizeDeviceBlockPool(true);
+    }
 
     coordinator_manager_->setCPSlotMapper(cp_slot_mapper_);
     coordinator_manager_->setSkipRemoteReusedWrite(pd_sep_config_.role_type == RoleType::PREFILL);
@@ -433,6 +438,10 @@ std::shared_ptr<BroadcastManager> KVCacheManager::createMultiRankBlockTransferMa
 
 const CacheConfig& KVCacheManager::cacheConfig() const {
     return config_;
+}
+
+int KVCacheManager::reuseUnitTokens() const {
+    return cp_slot_mapper_ ? cp_slot_mapper_->reuseBlockTokens(config_) : static_cast<int>(config_.seq_size_per_block);
 }
 
 const CacheConfig& KVCacheManager::getMTPModuleCacheConfig(int mtp_module_id) const {

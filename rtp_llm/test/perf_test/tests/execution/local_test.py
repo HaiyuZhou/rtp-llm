@@ -455,7 +455,7 @@ class PrefillBackendIntegrationTest(unittest.TestCase):
             )
             self.assertGreater(len(results), 1)
             # Three length profiles warm the shared batch size before cases.
-            self.assertEqual((len(plan.cases) + 3) * 9 + 3, len(events))
+            self.assertEqual((len(plan.cases) + 3) * 9 + 2, len(events))
             self.assertTrue(
                 (run_root / "checkpoints" / "prefill_warmup_sweep.json").is_file()
             )
@@ -463,7 +463,7 @@ class PrefillBackendIntegrationTest(unittest.TestCase):
             self.assertTrue(
                 (run_root / "checkpoints" / "prefill_cache_probe.json").is_file()
             )
-            events = events[3:]
+            events = events[2:]
             for offset in range(0, len(events), 9):
                 self.assertEqual(endpoint + "/update_scheduler_info", events[offset][0])
                 self.assertEqual(

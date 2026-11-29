@@ -216,6 +216,7 @@ class PrefillPlannerTest(unittest.TestCase):
 
         payload = prefill_planner_payload()
         payload["workload"]["workspace_tokens"] = 256
+        payload["workload"]["synthetic_cache_reuse"] = False
         workload, engine = prefill_planner_parsed(payload)
         with self.assertRaisesRegex(PlanningError, "seed.*workspace_tokens"):
             plan_prefill_cases(workload, engine)

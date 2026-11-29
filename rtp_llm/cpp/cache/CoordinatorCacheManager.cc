@@ -1144,7 +1144,35 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
     prepared.referenced_blocks.resize(kv_cache_groups_.size());
     std::shared_ptr<LoadAsyncContext> load_context;
 
-    if (malloc_info.enable_cache_lookup) {
+    if (malloc_info.force_reuse_length.has_value()) {
+        const int requested_reuse = *malloc_info.force_reuse_length;
+        const int max_reuse       = config_.maxPrefixReuseTokens(seq_len);
+        const int unit_tokens     = std::max(1, reuse_unit_tokens);
+        if (requested_reuse < 0 || requested_reuse > max_reuse
+            || (requested_reuse > 0 && requested_reuse % unit_tokens != 0)
+            || (requested_reuse > 0
+                && !malloc_info.complete_token_ids->isValidReuseLength(requested_reuse,
+                                                                       config_.cache_min_replay_tokens))) {
+            RTP_LLM_LOG_ERROR(
+                "invalid force_reuse_length=%d (seq_len=%d, max_reuse=%d, reuse_unit_tokens=%d, request_id=%ld)",
+                requested_reuse,
+                seq_len,
+                max_reuse,
+                unit_tokens,
+                malloc_info.request_id);
+            return MallocResult{false, 0, 0, MallocStatus::INTERNAL_ERROR};
+        }
+        const size_t synthetic_blocks  = requested_reuse > 0 ? static_cast<size_t>(requested_reuse / unit_tokens) : 0;
+        prepared.matched_device_blocks = synthetic_blocks;
+        prepared.total_logical_blocks  = synthetic_blocks;
+        prepared.synthetic_reuse       = true;
+        prepared.original_sizes.reserve(static_cast<size_t>(config_.groupNums()));
+        for (int group_id = 0; group_id < config_.groupNums(); ++group_id) {
+            const auto& tag = config_.groupTags()[static_cast<size_t>(group_id)];
+            prepared.original_sizes.push_back(kv_resource->blocksNum(0, tag));
+        }
+        kv_resource->cacheResource(0).setDeviceReuseBlockNum(synthetic_blocks);
+    } else if (malloc_info.enable_cache_lookup) {
         CacheKeysType match_keys = cpCanonicalCacheKeys(cp_mapper, cache_keys);
         const size_t  max_keys   = static_cast<size_t>(config_.maxPrefixReuseTokens(seq_len))
                                 / static_cast<size_t>(std::max(1, reuse_unit_tokens));
@@ -1231,16 +1259,57 @@ bool CoordinatorCacheManager::materializeInitialBlocks(const MallocInfo& malloc_
     prepared.required_positions.assign(kv_cache_groups_.size(), {});
 
     if (matched_blocks > 0) {
-        for (const GroupSetPtr& group_set : block_tree_cache_->groupSets()) {
-            for (const auto& tag : group_set->groupTags()) {
-                kv_resource.mutableBlockIds(0, tag).resize(
-                    loadTargetPosition(matched_blocks - 1, tag, cp_mapper, cp_scale) + 1);
+        if (block_tree_cache_) {
+            for (const GroupSetPtr& group_set : block_tree_cache_->groupSets()) {
+                for (const auto& tag : group_set->groupTags()) {
+                    kv_resource.mutableBlockIds(0, tag).resize(
+                        loadTargetPosition(matched_blocks - 1, tag, cp_mapper, cp_scale) + 1);
+                }
+            }
+        } else if (prepared.synthetic_reuse) {
+            for (const auto& group : kv_cache_groups_) {
+                if (group->prefixReuseEnabled()) {
+                    kv_resource.mutableBlockIds(0, group->tag())
+                        .resize(loadTargetPosition(matched_blocks - 1, group->tag(), cp_mapper, cp_scale) + 1);
+                }
             }
         }
     }
     auto add_target = [&](size_t path, size_t group_id, const std::string& tag) {
         prepared.required_positions[group_id].insert(loadTargetPosition(path, tag, cp_mapper, cp_scale));
     };
+    if (prepared.synthetic_reuse && matched_blocks > 0) {
+        if (block_tree_cache_) {
+            for (const GroupSetPtr& group_set : block_tree_cache_->groupSets()) {
+                if (malloc_info.pd_decode_linear_tail_only && group_set->groupType() == CacheGroupType::LINEAR) {
+                    continue;
+                }
+                const size_t reuse_count = std::min(group_set->computeReuseBlockCount(matched_blocks), matched_blocks);
+                const size_t begin       = matched_blocks - reuse_count;
+                for (const auto& tag : group_set->groupTags()) {
+                    const size_t group_id = groupIdForTag(tag);
+                    for (size_t path = begin; path < matched_blocks; ++path) {
+                        add_target(path, group_id, tag);
+                    }
+                }
+            }
+        } else {
+            for (size_t group_id = 0; group_id < kv_cache_groups_.size(); ++group_id) {
+                const auto& group = kv_cache_groups_[group_id];
+                if (!group->prefixReuseEnabled()
+                    || (malloc_info.pd_decode_linear_tail_only && group->policy().group_type == CacheGroupType::LINEAR)) {
+                    continue;
+                }
+                const size_t reuse_count =
+                    group->policy().group_type == CacheGroupType::FULL ?
+                        matched_blocks :
+                        std::min(static_cast<size_t>(std::max<size_t>(1, group->activeTailBlocks())), matched_blocks);
+                for (size_t path = matched_blocks - reuse_count; path < matched_blocks; ++path) {
+                    add_target(path, group_id, group->tag());
+                }
+            }
+        }
+    }
     if (context != nullptr) {
         for (size_t i = 0; i < context->loadDescs().size(); ++i) {
             const auto& desc = context->loadDescs()[i];
@@ -1304,8 +1373,8 @@ bool CoordinatorCacheManager::materializeInitialBlocks(const MallocInfo& malloc_
             }
         }
     }
-    prepared.materialize_status =
-        evaluatePreparedInitCapacity(malloc_info, reserveBlocksNum(), prepared, context != nullptr);
+    prepared.materialize_status = evaluatePreparedInitCapacity(
+        malloc_info, reserveBlocksNum(), prepared, context != nullptr || prepared.synthetic_reuse);
     if (prepared.materialize_status != MallocStatus::NONE) {
         return false;
     }
@@ -2443,9 +2512,11 @@ bool CoordinatorCacheManager::doInit() {
             pool_config.use_pinned_cpu_backing = allocation_type_ == AllocationType::HOST;
             pool_config.use_device_malloc_backing =
                 use_device_malloc_block_pool_ && allocation_type_ == AllocationType::DEVICE;
+            pool_config.randomize_free_blocks = randomize_device_block_pool_;
         } else if (policy.memory_placement == CacheMemoryPlacement::HOST_PINNED) {
             pool_config.use_pinned_cpu_backing    = true;
             pool_config.use_device_malloc_backing = false;
+            pool_config.randomize_free_blocks     = randomize_device_block_pool_;
         } else {
             RTP_LLM_LOG_ERROR("unsupported cache memory placement=%d for group=%d",
                               static_cast<int>(policy.memory_placement),

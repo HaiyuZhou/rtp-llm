@@ -90,9 +90,7 @@ class DistributedRuntimeTest(unittest.TestCase):
             (plan, source) = external_plan(root)
             with prefill_external_FakeModelServer(
                 [
-                    prefill_external_aux(16, 0, 5.0),
                     prefill_external_aux(16, 8, 5.0),
-                    prefill_external_aux(prefill_external_CASE_INPUT_LEN, 0, 5.0),
                     prefill_external_aux(
                         prefill_external_CASE_INPUT_LEN,
                         prefill_external_CASE_CACHE_LEN,

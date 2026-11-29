@@ -81,6 +81,7 @@ cc_library(
         "//rtp_llm/models_py/bindings/core:tensor_holder",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@havenask//aios/autil:env_util",
         "@havenask//aios/autil:json",
         "//rtp_llm/cpp/model_rpc:tensor_pb_convert",
         "@havenask//aios/autil:lock_free",

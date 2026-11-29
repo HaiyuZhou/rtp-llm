@@ -99,6 +99,8 @@ class EngineServer:
             env["USE_BATCH_DECODE_SCHEDULER"] = (
                 "1" if use_batch_decode_scheduler else "0"
             )
+            if use_batch_decode_scheduler:
+                env["PERF_TEST"] = "1"
         if getattr(self._args, "cache_profile_backend", "kineto") == "nsys":
             env["GEN_TIMELINE_SYNC"] = "0"
             engine_cli += " --gen_timeline_sync=False"

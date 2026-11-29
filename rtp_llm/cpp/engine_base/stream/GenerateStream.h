@@ -681,6 +681,10 @@ public:
         return generate_input_->generate_config->force_sp_accept;
     }
 
+    std::optional<int> forceReuseLength() const {
+        return generate_input_->generate_config->force_reuse_length;
+    }
+
     std::string traceId() const {
         if (!generate_input_->request_info.trace_id.empty()) {
             return generate_input_->request_info.trace_id;

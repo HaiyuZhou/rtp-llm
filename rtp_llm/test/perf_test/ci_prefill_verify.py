@@ -110,11 +110,12 @@ def verify_prefill_run(root: Path, *, require_interactive_charts: bool = True) -
     probe = _json(root, "checkpoints/prefill_cache_probe.json")
     block = probe.get("block_size")
     responses = probe.get("responses", {})
+    synthetic_probe = probe.get("synthetic_cache_reuse") is True
     _require(
         probe.get("status") == "ok"
         and type(block) is int
         and block > 0
-        and responses.get("seed", {}).get("reuse_len") == 0
+        and (synthetic_probe or responses.get("seed", {}).get("reuse_len") == 0)
         and responses.get("measure", {}).get("reuse_len") == block,
         "cache probe did not demonstrate one-block reuse",
     )

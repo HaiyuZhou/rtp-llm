@@ -141,6 +141,7 @@ class RuntimeAdapterTest(unittest.TestCase):
         self.assertEqual("false", spec.environment["TOKENIZERS_PARALLELISM"])
         self.assertEqual("2", spec.environment["WORLD_SIZE"])
         self.assertEqual("1", spec.environment["USE_BATCH_DECODE_SCHEDULER"])
+        self.assertEqual("1", spec.environment["PERF_TEST"])
         self.assertIn("--model_type=qwen_2", spec.argv)
         self.assertIn("--checkpoint_path=/models/qwen", spec.argv)
         self.assertIn("--tokenizer_path=/models/qwen-tokenizer", spec.argv)

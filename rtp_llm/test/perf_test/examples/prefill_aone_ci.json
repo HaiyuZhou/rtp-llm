@@ -33,6 +33,7 @@
     "measure_runs": 1,
     "seed": 1,
     "max_cases": 30,
+    "synthetic_cache_reuse": false,
     "request_batches": [
       {
         "request_groups": [

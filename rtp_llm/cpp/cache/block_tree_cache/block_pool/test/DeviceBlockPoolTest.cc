@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DeviceBlockPool.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -592,6 +593,34 @@ TEST(DeviceBlockPoolTest, MallocAllocatesLowestBlockFirst) {
     EXPECT_EQ(*b1, 1);
     EXPECT_EQ(*b2, 2);
     EXPECT_EQ(*b3, 3);
+}
+
+TEST(DeviceBlockPoolTest, RandomizeFreeBlocksScattersAllocationsWithoutDuplicates) {
+    auto config                   = makeConfig();
+    config->randomize_free_blocks = true;
+    DeviceBlockPool pool(config);
+    ASSERT_TRUE(pool.init());
+
+    const size_t total = pool.totalBlocksNum();
+    auto         first = pool.malloc(total);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ(first->size(), total);
+
+    std::vector<BlockIdxType> sorted = *first;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < total; ++i) {
+        EXPECT_EQ(sorted[i], static_cast<BlockIdxType>(i + 1));
+    }
+    EXPECT_NE(*first, sorted);
+
+    pool.incRef(*first);
+    pool.decRef(*first);
+
+    auto second = pool.malloc(total);
+    ASSERT_TRUE(second.has_value());
+    std::vector<BlockIdxType> sorted2 = *second;
+    std::sort(sorted2.begin(), sorted2.end());
+    EXPECT_EQ(sorted2, sorted);
 }
 
 }  // namespace rtp_llm

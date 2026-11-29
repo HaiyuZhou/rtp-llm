@@ -442,7 +442,8 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                                        && !stream_->needsDecodeAfterPrefill();
         const bool finished_successfully =
             !side_channel_only && !stream_->hasErrorWithoutLock() && stream_->getStatus() == StreamState::FINISHED;
-        if (reuseCache() && finished_successfully) {
+        const bool allow_cache_publish = finished_successfully && !stream_->forceReuseLength().has_value();
+        if (reuseCache() && allow_cache_publish) {
             const Tier target_tier = insertTarget();
             RTP_LLM_LOG_DEBUG("tryReleaseKVBlock: stream=%ld, inserting cache, curBlocksNum=%d, target_tier=%s",
                               stream_->streamId(),
@@ -467,7 +468,7 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                 StreamStateToString(stream_->getStatus()).c_str());
         }
 
-        if (finished_successfully && writebackEligible()) {
+        if (allow_cache_publish && writebackEligible()) {
             MetaImpl meta(false, false, "");
             meta.fillRoutingContext(stream_, writeback_kv_step_);
             resource_context_.cache_manager->asyncWriteBack(batch_kv_cache_resource_,
@@ -563,7 +564,28 @@ absl::Status StreamCacheResource::initKVBlock() {
     const bool is_decode_role  = (resource_context_.role_type == RoleType::DECODE);
     const bool is_first_malloc = (batch_kv_cache_resource_->curBlocksNum() == 0);
 
-    if (disable_first_malloc_reuse && is_decode_role && is_first_malloc) {
+    if (const auto forced_reuse = stream_->forceReuseLength(); forced_reuse.has_value()) {
+        if (!resource_context_.enable_synthetic_reuse) {
+            return absl::InvalidArgumentError("force_reuse_length requires PERF_TEST=1 and use_batch_decode_scheduler");
+        }
+        const auto& cache_config = resource_context_.cache_manager->cacheConfig();
+        const int   seq_len      = malloc_info.complete_token_ids->seqLength();
+        const int   unit_tokens  = std::max(1, resource_context_.cache_manager->reuseUnitTokens());
+        const int   max_reuse    = cache_config.maxPrefixReuseTokens(seq_len);
+        if (*forced_reuse < 0 || *forced_reuse > max_reuse || (*forced_reuse > 0 && *forced_reuse % unit_tokens != 0)
+            || (*forced_reuse > 0
+                && !malloc_info.complete_token_ids->isValidReuseLength(*forced_reuse,
+                                                                       cache_config.cache_min_replay_tokens))) {
+            return absl::InvalidArgumentError("invalid force_reuse_length=" + std::to_string(*forced_reuse)
+                                              + " for seq_len=" + std::to_string(seq_len)
+                                              + " (max_reuse=" + std::to_string(max_reuse)
+                                              + ", reuse_unit_tokens=" + std::to_string(unit_tokens) + ")");
+        }
+        malloc_info.reuse_cache            = true;
+        malloc_info.enable_cache_lookup    = false;
+        malloc_info.enable_storage_backend = false;
+        malloc_info.force_reuse_length     = *forced_reuse;
+    } else if (disable_first_malloc_reuse && is_decode_role && is_first_malloc) {
         malloc_info.reuse_cache         = false;
         malloc_info.enable_cache_lookup = false;
     } else {
@@ -571,8 +593,10 @@ absl::Status StreamCacheResource::initKVBlock() {
         malloc_info.enable_cache_lookup = enableCacheLookup();
     }
     malloc_info.enable_remove_skipped_blocks = false;
-    malloc_info.enable_storage_backend     = !skip_remote_cache_;
-    malloc_info.pd_decode_linear_tail_only  = pd_decode_linear_tail_only_;
+    if (!malloc_info.force_reuse_length.has_value()) {
+        malloc_info.enable_storage_backend = !skip_remote_cache_;
+    }
+    malloc_info.pd_decode_linear_tail_only   = pd_decode_linear_tail_only_;
     malloc_info.max_chunk_tokens =
         stream_->chunkedPrefillEnabled() && stream_->isContextStream() ? stream_->maxChunkSize() : 0;
 
@@ -901,7 +925,7 @@ void StreamCacheResource::publishPrefillCache(int processed_length) {
     const auto& manager     = resource_context_.cache_manager;
     const auto  target_tier = insertTarget();
     if (fake_inited_ || !manager || !manager->cacheConfig().linear_replay.enabled() || !reuseCache()
-        || target_tier == Tier::NONE || processed_length <= 0) {
+        || stream_->forceReuseLength().has_value() || target_tier == Tier::NONE || processed_length <= 0) {
         return;
     }
     // Called by completed Prefill bookkeeping before Decode can prune the
@@ -1008,7 +1032,7 @@ bool StreamCacheResource::canReclaimLinearHistory(int target_batch_size) const {
         || stream_->hasErrorWithoutLock() || stream_->hasNumBeams() || batch_kv_cache_resource_->batchSize() != 1
         || target_batch_size != 1 || stream_->maxBatchSize() != 1 || !block_update_mapping_.empty()
         || pd_decode_linear_tail_only_ || resource_context_.role_type != RoleType::PDFUSION || stream_->queryPdSep()
-        || p2pReleasePending()) {
+        || p2pReleasePending() || stream_->forceReuseLength().has_value()) {
         return false;
     }
     // DEVICE publication acquires tree references synchronously. Lower-tier
@@ -1039,7 +1063,7 @@ void StreamCacheResource::drainLinearHistory() {
         || curBlocksNum() == 0) {
         return;
     }
-    const bool reuse_cache = reuseCache();
+    const bool reuse_cache = reuseCache() && !stream_->forceReuseLength().has_value();
     const int committed_tokens =
         std::min(pending_linear_history_committed_tokens_, std::max(0, stream_->seqLength() - 1));
     updateCacheKeys(batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), seqSizePerBlock());

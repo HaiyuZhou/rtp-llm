@@ -404,6 +404,42 @@ class PrefillVerificationTest(unittest.TestCase):
                     require_interactive_charts=self.require_interactive_charts,
                 )
 
+    def test_synthetic_cache_probe_passes_and_invalid_probes_fail(self):
+        self.write(
+            "checkpoints/prefill_cache_probe.json",
+            dict(
+                status="ok",
+                block_size=64,
+                synthetic_cache_reuse=True,
+                responses=dict(measure=dict(reuse_len=64)),
+            ),
+        )
+        summary = self.verify(
+            self.root, require_interactive_charts=self.require_interactive_charts
+        )
+        self.assertEqual(summary["valid_geometries"], 30)
+
+        for bad_probe in (
+            dict(
+                status="ok",
+                block_size=64,
+                synthetic_cache_reuse=True,
+                responses=dict(measure=dict(reuse_len=0)),
+            ),
+            dict(
+                status="ok",
+                block_size=64,
+                synthetic_cache_reuse=False,
+                responses=dict(measure=dict(reuse_len=64)),
+            ),
+        ):
+            self.write("checkpoints/prefill_cache_probe.json", bad_probe)
+            with self.assertRaises(ValueError):
+                self.verify(
+                    self.root,
+                    require_interactive_charts=self.require_interactive_charts,
+                )
+
     SVG_FALLBACK_CHART = "<!doctype html><html><body><h1>Prefill 3D chart</h1><p>Plotly unavailable; showing static chart.</p><svg></svg></body></html>"
     EMBEDDED_PLOTLY_CHART = "<!doctype html><html><body><div id=\"chart\"></div><script>/* plotly.js v1.2.3 */ window.Plotly = {}; window.Plotly.newPlot = function () {}; window.Plotly.react = function () {}; window.Plotly.relayout = function () {};</script><script>const layout = {updatemenus: []}; Plotly.newPlot('chart', [], layout);</script></body></html>"
 

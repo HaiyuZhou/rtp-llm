@@ -137,6 +137,10 @@ public:
         use_device_malloc_block_pool_ = use_device_malloc_block_pool;
     }
 
+    void setRandomizeDeviceBlockPool(bool randomize_device_block_pool) {
+        randomize_device_block_pool_ = randomize_device_block_pool;
+    }
+
     void setSkipRemoteReusedWrite(bool skip_remote_reused_write) {
         skip_remote_reused_write_ = skip_remote_reused_write;
     }
@@ -249,6 +253,7 @@ protected:
     std::shared_ptr<CPSlotMapper>      cp_slot_mapper_;
     const kmonitor::MetricsReporterPtr metrics_reporter_             = nullptr;
     bool                               use_device_malloc_block_pool_ = false;
+    bool                               randomize_device_block_pool_  = false;
 
     size_t  reserve_block_num_{0};
     int64_t reserve_block_ratio_{0};
@@ -264,6 +269,7 @@ protected:
         ReuseAccounting                reuse_accounting;
         size_t                         matched_device_blocks = 0;
         size_t                         total_logical_blocks  = 0;
+        bool                           synthetic_reuse       = false;
         std::vector<RequiredPositions> required_positions;
         std::vector<BlockIndicesType>  referenced_blocks;
         std::vector<size_t>            original_sizes;

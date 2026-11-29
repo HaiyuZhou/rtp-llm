@@ -437,6 +437,7 @@ cc_library(
         "//rtp_llm/models_py/bindings/core:type_convert",
         "//rtp_llm/models_py/bindings:op_defs",
         "//rtp_llm/cpp/utils:profiling_scope",
+        "@havenask//aios/autil:env_util",
     ] + torch_deps() + select({
         "//:using_remote_kv_cache": [
             "//rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm:kvcm_storage_backend",

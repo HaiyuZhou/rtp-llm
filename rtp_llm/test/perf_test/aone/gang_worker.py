@@ -862,6 +862,7 @@ def _default_server_runner(context: GangWorkerContext, *, config_path: str):
         # Match the legacy decode runner's engine switches.
         "USE_BATCH_DECODE_SCHEDULER": "1",
         "FAKE_BALANCE_EXPERT": "1",
+        "PERF_TEST": "1",
     }
     if int(plan["machine_count"]) > 1:
         # Symmetric-memory custom all-reduce passes file descriptors between

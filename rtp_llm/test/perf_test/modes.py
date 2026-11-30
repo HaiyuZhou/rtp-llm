@@ -133,10 +133,17 @@ class DecodeAdapter:
 
 class PrefillAdapter:
     def __init__(
-        self, runner_factory: Callable[[ModeExecutionContext], Any], *, probe=None
+        self,
+        runner_factory: Callable[[ModeExecutionContext], Any],
+        *,
+        probe=None,
+        inline_profiler_factory: Optional[
+            Callable[[ModeExecutionContext, Optional[Any]], Any]
+        ] = None,
     ):
         self._runner_factory = runner_factory
         self._probe = probe
+        self._inline_profiler_factory = inline_profiler_factory
 
     def run(
         self,
@@ -153,6 +160,11 @@ class PrefillAdapter:
             {case.case_id for case in context.plan.cases}
             if selected_case_ids is None
             else set(selected_case_ids)
+        )
+        inline_profiler = (
+            None
+            if self._inline_profiler_factory is None
+            else self._inline_profiler_factory(context, selected)
         )
         cases: List[Dict[str, Any]] = []
         for planned in context.plan.cases:
@@ -198,30 +210,76 @@ class PrefillAdapter:
             else:
                 _assert_engine_healthy(context.session)
             context.store.write_checkpoint("prefill_warmup_sweep", warmup_report)
-        for planned_case in context.plan.cases:
-            if planned_case.case_id not in selected:
-                continue
-            case = thaw(planned_case.identity)
-            case["case_id"] = planned_case.case_id
-            try:
-                _assert_engine_healthy(context.session)
-                result = runner.run_case(case)
-                _assert_engine_healthy(context.session)
-            except EngineLifecycleError:
-                raise
-            except Exception as error:
-                _assert_engine_healthy(context.session)
-                result = _request_failure(case, error)
-            context.store.write_prefill_case(planned_case.case_id, result)
-            results.append(result)
+        session_reusable = True
+        try:
+            for planned_case in context.plan.cases:
+                if planned_case.case_id not in selected:
+                    continue
+                case = thaw(planned_case.identity)
+                case["case_id"] = planned_case.case_id
+                try:
+                    if not session_reusable:
+                        raise RuntimeError(
+                            "prefill case not executed: profiling session requires "
+                            "engine shutdown after incomplete capture"
+                        )
+                    _assert_engine_healthy(context.session)
+                    result = runner.run_case(case)
+                    _assert_engine_healthy(context.session)
+                except EngineLifecycleError:
+                    raise
+                except Exception as error:
+                    _assert_engine_healthy(context.session)
+                    result = _request_failure(case, error)
+                if (
+                    result.get("status") == "ok"
+                    and inline_profiler is not None
+                    and inline_profiler.should_profile(planned_case.case_id)
+                ):
+                    try:
+                        _assert_engine_healthy(context.session)
+                        profiling_ref = inline_profiler.profile_case(case, runner)
+                        _assert_engine_healthy(context.session)
+                    except EngineLifecycleError as error:
+                        if isinstance(result.get("metrics"), dict):
+                            result["metrics"]["profiling"] = {
+                                "status": "failed",
+                                "manifest_path": inline_profiler.manifest_relpath,
+                                "error": error_message(error),
+                            }
+                        context.store.write_prefill_case(planned_case.case_id, result)
+                        raise
+                    except Exception as error:
+                        _assert_engine_healthy(context.session)
+                        profiling_ref = {
+                            "status": "failed",
+                            "manifest_path": inline_profiler.manifest_relpath,
+                            "error": error_message(error),
+                        }
+                    if isinstance(result.get("metrics"), dict):
+                        result["metrics"]["profiling"] = profiling_ref
+                    session_reusable = (
+                        session_reusable
+                        and getattr(inline_profiler, "session_reusable", True)
+                        is not False
+                    )
+                context.store.write_prefill_case(planned_case.case_id, result)
+                results.append(result)
+        finally:
+            if inline_profiler is not None:
+                inline_profiler.finalize()
         failed = [result for result in results if result["status"] != "ok"]
         if failed:
+            message = f"{len(failed)} of {len(results)} prefill cases failed validation"
+            if not session_reusable:
+                message += (
+                    "; prefill profiling capture did not complete; "
+                    "the engine session requires shutdown"
+                )
             return ModeExecutionResult(
                 state=RunState.PARTIAL,
                 case_results=tuple(results),
-                failure=CaseExecutionError(
-                    f"{len(failed)} of {len(results)} prefill cases failed validation"
-                ),
+                failure=CaseExecutionError(message),
             )
         return ModeExecutionResult(
             state=RunState.COMPLETED,
@@ -232,11 +290,27 @@ class PrefillAdapter:
         return self.run(context)
 
 
-def create_prefill_adapter(config: Mapping[str, Any], tokenizer: Any) -> PrefillAdapter:
+def create_prefill_adapter(
+    config: Mapping[str, Any],
+    tokenizer: Any,
+    *,
+    profiler_directory: Any = None,
+    profile_case_ids: Optional[Any] = None,
+    profile_selection: Optional[Any] = None,
+    profile_session_id: Optional[str] = None,
+    local_tp_ranks: Optional[int] = None,
+) -> PrefillAdapter:
+    from pathlib import Path
+
     from rtp_llm.test.perf_test.config_schema import DEFAULT_PREFILL_TRANSPORT
     from rtp_llm.test.perf_test.prefill.probe import (
         probe_cache_block,
         resolve_probe_block_size,
+    )
+    from rtp_llm.test.perf_test.prefill.profile import PrefillInlineProfiler
+    from rtp_llm.test.perf_test.prefill.profile_selection import (
+        inline_profiling_enabled,
+        select_prefill_profile_cases,
     )
     from rtp_llm.test.perf_test.prefill.runner import (
         PrefillRunner,
@@ -247,6 +321,47 @@ def create_prefill_adapter(config: Mapping[str, Any], tokenizer: Any) -> Prefill
     commit_tail = int(workload["commit_tail_tokens"])
     block_size = resolve_probe_block_size(config)
     synthetic_cache_reuse = bool(workload.get("synthetic_cache_reuse", True))
+    profiling_cfg = workload.get("profiling")
+
+    def inline_profiler_factory(context: ModeExecutionContext, active_cases: Any):
+        if profile_case_ids is not None:
+            selected_ids = tuple(profile_case_ids)
+            selections = list(profile_selection or ())
+        elif inline_profiling_enabled(profiling_cfg):
+            selected_ids, selections = select_prefill_profile_cases(
+                context.plan.cases, profiling_cfg
+            )
+        else:
+            return None
+        if active_cases is not None:
+            selected_ids = tuple(cid for cid in selected_ids if cid in active_cases)
+            active_set = set(selected_ids)
+            selections = [
+                item for item in selections if item.get("case_id") in active_set
+            ]
+        if not selected_ids:
+            return None
+        run_root = Path(context.plan.result_directory)
+        source_dir = (
+            Path(profiler_directory)
+            if profiler_directory is not None
+            else run_root.resolve() / "engine_traces"
+        )
+        session_log_path = getattr(context.session, "log_path", None) or getattr(
+            getattr(context.session, "diagnostics", None), "log_path", None
+        )
+        return PrefillInlineProfiler(
+            run_root=run_root,
+            source_trace_dir=source_dir,
+            config=config,
+            selected_case_ids=selected_ids,
+            selection_records=selections,
+            session_id=profile_session_id or "inline-prefill",
+            local_tp_ranks=local_tp_ranks,
+            log_path=session_log_path,
+            health_check=lambda: _assert_engine_healthy(context.session),
+        )
+
     return PrefillAdapter(
         lambda context: PrefillRunner(
             context.session.client,
@@ -267,4 +382,5 @@ def create_prefill_adapter(config: Mapping[str, Any], tokenizer: Any) -> Prefill
             commit_tail,
             synthetic_cache_reuse=synthetic_cache_reuse,
         ),
+        inline_profiler_factory=inline_profiler_factory,
     )

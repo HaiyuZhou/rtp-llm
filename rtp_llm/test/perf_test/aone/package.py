@@ -163,21 +163,42 @@ def generate_aone_package(
     normalized_ownership = _validated_ownership(plan, ownership)
     resource = plan.resource_plan
     assert isinstance(resource, AOneResourcePlan)
+    from rtp_llm.test.perf_test.prefill.profile_selection import (
+        select_prefill_profile_cases,
+    )
+
     cases = {case.case_id: case.to_dict() for case in plan.cases}
-    shard_payload = {
+    profile_ids, profile_selection = select_prefill_profile_cases(
+        plan.cases, thaw(plan.resolved_config)["workload"].get("profiling")
+    )
+    profile_id_set = set(profile_ids)
+    shards_payload = []
+    for index, case_ids in enumerate(normalized_ownership):
+        shard_entry: Dict[str, Any] = {
+            "shard_id": f"shard-{index:04d}",
+            "cases": [cases[case_id] for case_id in case_ids],
+        }
+        if profile_id_set:
+            shard_case_set = set(case_ids)
+            shard_entry["profile_case_ids"] = [
+                case_id for case_id in case_ids if case_id in profile_id_set
+            ]
+            shard_entry["profile_selection"] = [
+                record
+                for record in profile_selection
+                if record["case_id"] in shard_case_set
+            ]
+        shards_payload.append(shard_entry)
+    shard_payload: Dict[str, Any] = {
         "schema_version": PACKAGE_SCHEMA_VERSION,
         "run_id": run_id,
         "mode": plan.mode,
         "config_fingerprint": plan.config_fingerprint,
         "workload_fingerprint": plan.workload_fingerprint,
-        "shards": [
-            {
-                "shard_id": f"shard-{index:04d}",
-                "cases": [cases[case_id] for case_id in case_ids],
-            }
-            for index, case_ids in enumerate(normalized_ownership)
-        ],
+        "shards": shards_payload,
     }
+    if profile_selection:
+        shard_payload["profile_selection"] = profile_selection
 
     return _write_package(
         root,

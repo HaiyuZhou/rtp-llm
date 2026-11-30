@@ -319,9 +319,20 @@ def create_maga_handle(
     plan: ExecutionPlan, *, profile_directory=None, nsys_session=None
 ) -> MagaEngineHandle:
     """Create, but do not start, the real local model server handle."""
+    from rtp_llm.test.perf_test.prefill.profile_selection import (
+        inline_profiling_enabled,
+    )
     from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 
-    if profile_directory is None and plan.mode == "decode":
+    if profile_directory is None and (
+        plan.mode == "decode"
+        or (
+            plan.mode == "prefill"
+            and inline_profiling_enabled(
+                thaw(plan.resolved_config)["workload"].get("profiling")
+            )
+        )
+    ):
         profile_directory = Path(plan.result_directory).resolve() / "engine_traces"
         profile_directory.mkdir(parents=True, exist_ok=True)
     spec = build_engine_launch_spec(plan)

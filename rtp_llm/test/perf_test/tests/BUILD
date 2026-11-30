@@ -60,6 +60,7 @@ _TESTS = {
     "prefill/dashsc_transport_test": ["//rtp_llm/test/perf_test:perf_test_runtime_lib"],
     "prefill/fingerprints_test": [],
     "prefill/formula_test": ["//rtp_llm/test/perf_test:perf_test_runtime_lib"],
+    "prefill/inline_profiling_test": ["//rtp_llm/test/perf_test:aone_lib"],
     "prefill/logarithmic_grid_test": ["//rtp_llm/test/perf_test:aone_lib"],
     "prefill/planner_test": [],
     "prefill/runner_test": ["//rtp_llm/test/perf_test:perf_test_runtime_lib"],
@@ -78,6 +79,7 @@ _RUNTIME_SUPPORT_TESTS = [
     "execution/local_test",
     "execution/profiling_test",
     "experiments/experiment_test",
+    "prefill/inline_profiling_test",
     "prefill/runner_test",
     "prefill/workload_test",
 ]

@@ -14,7 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Mapping, Tuple
 
-from rtp_llm.test.perf_test.errors import error_message
+from rtp_llm.test.perf_test.errors import EngineLifecycleError, error_message
 from rtp_llm.test.perf_test.prefill.measurement import PREFILL_MEASUREMENT_CONTRACT
 from rtp_llm.test.perf_test.prefill.prompts import (
     PrefixPromptFactory,
@@ -328,6 +328,116 @@ class PrefillRunner:
         except Exception as error:
             return "request_failed", error_message(error)
         return None
+
+    def _build_case_members(
+        self, case: Dict[str, Any], prompt_count: int
+    ) -> List[Dict[str, Any]]:
+        grouped = "request_groups" in case
+        if grouped:
+            return build_grouped_prompts(self.factory, case, prompt_count)
+        batch_size = int(case["batch_size"])
+        input_len = int(case["input_len"])
+        cache_len = int(case["cache_len"])
+        return [
+            {
+                "input_len": input_len,
+                "cache_len": cache_len,
+                "prefix_id": f"{case['case_id']}_r{member}",
+                "prompts": self.factory.build_case_prompts(
+                    f"{case['case_id']}_r{member}",
+                    input_len,
+                    cache_len,
+                    prompt_count,
+                ),
+            }
+            for member in range(batch_size)
+        ]
+
+    def run_profile_round(self, case: Dict[str, Any], client: Any) -> Dict[str, Any]:
+        """Run one diagnostic concurrent round reusing already-warmed/seeded state."""
+        batch_size = int(case["batch_size"])
+        measure_runs = int(case["measure_runs"])
+        # Index 0 is warmup, indices 1..measure_runs are formal rounds; index
+        # measure_runs + 1 gives a fresh suffix sharing the already-seeded prefix.
+        prompt_count = measure_runs + 2
+        prompt_index = prompt_count - 1
+        members = self._build_case_members(case, prompt_count)
+        try:
+            client.configure_scheduler(batch_size, mode="prefill")
+        except EngineLifecycleError:
+            raise
+        except Exception as error:
+            return self._failure(case, "request_failed", error_message(error))
+
+        with ThreadPoolExecutor(max_workers=batch_size) as executor:
+            release = threading.Event()
+            aborted = False
+
+            def request_member(member: int) -> Dict[str, Any]:
+                release.wait()
+                if aborted:
+                    raise RuntimeError("profile round setup aborted")
+                prompts = members[member]["prompts"]
+                extra_kwargs = (
+                    {"force_reuse_length": int(members[member]["cache_len"])}
+                    if self.synthetic_cache_reuse
+                    else {}
+                )
+                return client.request(
+                    phase="measure",
+                    case_id=case["case_id"],
+                    request_index=member,
+                    run_index=measure_runs,
+                    prompt=prompts.run_texts[prompt_index],
+                    input_ids=prompts.run_ids[prompt_index],
+                    output_length=1,
+                    **extra_kwargs,
+                )
+
+            futures = []
+            setup_failure = None
+            try:
+                for member in range(batch_size):
+                    futures.append(executor.submit(request_member, member))
+            except Exception as error:
+                aborted = True
+                setup_failure = ("request_failed", error_message(error))
+            finally:
+                release.set()
+            responses = []
+            failures = []
+            lifecycle_error = None
+            for future in futures:
+                try:
+                    responses.append(future.result())
+                except EngineLifecycleError as error:
+                    if lifecycle_error is None:
+                        lifecycle_error = error
+                except Exception as error:
+                    failures.append(error_message(error))
+            if lifecycle_error is not None:
+                raise lifecycle_error
+            if setup_failure is not None:
+                return self._failure(case, *setup_failure)
+            if failures:
+                return self._failure(case, "request_failed", "; ".join(failures))
+            for member, response in enumerate(responses):
+                invalid = self._validate(
+                    response,
+                    input_len=members[member]["input_len"],
+                    expected_reuse=members[member]["cache_len"],
+                )
+                if invalid is not None:
+                    return self._failure(case, *invalid)
+
+        return {
+            "case_id": case["case_id"],
+            "identity": self._identity(case),
+            "status": "ok",
+            "runs": 1,
+            "errors": [],
+            "metrics": None,
+        }
 
     def run_case(self, case: Dict[str, Any]) -> Dict[str, Any]:
         if (

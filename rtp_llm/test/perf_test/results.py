@@ -106,6 +106,7 @@ class PrefillMetrics:
     wait_time_ms: Optional[Union[int, float]] = None
     warmup_used: Optional[bool] = None
     warmup_anomaly: Optional[Dict[str, Any]] = None
+    profiling: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         result = {
@@ -128,6 +129,8 @@ class PrefillMetrics:
             result["warmup_used"] = self.warmup_used
         if self.warmup_anomaly is not None:
             result["warmup_anomaly"] = copy.deepcopy(self.warmup_anomaly)
+        if self.profiling is not None:
+            result["profiling"] = copy.deepcopy(self.profiling)
         return result
 
 
@@ -230,7 +233,9 @@ def _parse_prefill_metrics(path: str, value: Any) -> PrefillMetrics:
     }
     _required(path, raw, fields)
     unknown = sorted(
-        set(raw) - fields - {"ttft_ms", "wait_time_ms", "warmup_used", "warmup_anomaly"}
+        set(raw)
+        - fields
+        - {"ttft_ms", "wait_time_ms", "warmup_used", "warmup_anomaly", "profiling"}
     )
     if unknown:
         raise ResultSchemaError(f"{path}.{unknown[0]}: unknown field")
@@ -280,6 +285,11 @@ def _parse_prefill_metrics(path: str, value: Any) -> PrefillMetrics:
                 dict(_object(f"{path}.warmup_anomaly", raw["warmup_anomaly"]))
             )
             if raw.get("warmup_anomaly") is not None
+            else None
+        ),
+        profiling=(
+            _parse_profiling(f"{path}.profiling", raw["profiling"])
+            if raw.get("profiling") is not None
             else None
         ),
     )

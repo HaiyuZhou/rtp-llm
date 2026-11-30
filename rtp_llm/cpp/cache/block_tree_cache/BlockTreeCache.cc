@@ -164,12 +164,12 @@ void BlockTreeCache::scheduleCapacityCheck() {
     });
 }
 
-bool BlockTreeCache::executeFunction(BlockTreeCache*          cache,
-                                     int                      rank,
-                                     const FunctionRequestPB& request,
-                                     FunctionResponsePB&      response,
+bool BlockTreeCache::executeFunction(BlockTreeCache*                       cache,
+                                     int                                   rank,
+                                     const FunctionRequestPB&              request,
+                                     FunctionResponsePB&                   response,
                                      std::chrono::steady_clock::time_point deadline,
-                                     bool is_pp) {
+                                     bool                                  is_pp) {
     switch (request.request_case()) {
         case FunctionRequestPB::kCompletionQuery:
         case FunctionRequestPB::kCompletionForget:
@@ -186,19 +186,20 @@ bool BlockTreeCache::executeFunction(BlockTreeCache*          cache,
                 RTP_LLM_LOG_WARNING("block tree cache is not initialized");
                 return false;
             }
-            RTP_LLM_LOG_INFO("transfer_lifecycle event=rpc_execute_enter trace=%lu request=%ld rank=%ld timeout_ms=%ld",
-                             request.mem_request().transfer_trace_id(),
-                             request.mem_request().transfer_request_id(),
-                             static_cast<int64_t>(rank),
-                             request.mem_request().timeout_ms());
+            RTP_LLM_LOG_DEBUG(
+                "transfer_lifecycle event=rpc_execute_enter trace=%lu request=%ld rank=%ld timeout_ms=%ld",
+                request.mem_request().transfer_trace_id(),
+                request.mem_request().transfer_request_id(),
+                static_cast<int64_t>(rank),
+                request.mem_request().timeout_ms());
             std::vector<size_t> wire_item_indices;
-            auto& reply = *response.mutable_mem_response();
-            auto task = BlockTransferRequestConverter::decodeTransferTask(
+            auto&               reply = *response.mutable_mem_response();
+            auto                task  = BlockTransferRequestConverter::decodeTransferTask(
                 request.mem_request(), cache->groupSets(), reply, is_pp ? &wire_item_indices : nullptr);
             if (!task) {
                 return true;
             }
-            auto status = cache->executeTransfer(std::move(*task));
+            auto         status          = cache->executeTransfer(std::move(*task));
             const size_t wire_item_count = static_cast<size_t>(request.mem_request().copy_items_size());
             if (is_pp && wire_item_indices.size() != wire_item_count) {
                 status.expandBlockErrors(wire_item_indices.size());
@@ -214,11 +215,21 @@ bool BlockTreeCache::executeFunction(BlockTreeCache*          cache,
                 status.block_errors = std::move(wire_errors);
             }
             BlockTransferRequestConverter::encodeTransferResult(reply, status);
-            RTP_LLM_LOG_INFO("transfer_lifecycle event=rpc_execute_exit trace=%lu rank=%ld code=%ld buffer_safe=%d",
-                             request.mem_request().transfer_trace_id(),
-                             static_cast<int64_t>(rank),
-                             static_cast<int64_t>(status.status.code()),
-                             status.buffer_safe);
+            if (!status.status.ok()) {
+                RTP_LLM_LOG_WARNING(
+                    "transfer_lifecycle event=rpc_execute_exit trace=%lu rank=%ld code=%ld buffer_safe=%d",
+                    request.mem_request().transfer_trace_id(),
+                    static_cast<int64_t>(rank),
+                    static_cast<int64_t>(status.status.code()),
+                    status.buffer_safe);
+            } else {
+                RTP_LLM_LOG_DEBUG(
+                    "transfer_lifecycle event=rpc_execute_exit trace=%lu rank=%ld code=%ld buffer_safe=%d",
+                    request.mem_request().transfer_trace_id(),
+                    static_cast<int64_t>(rank),
+                    static_cast<int64_t>(status.status.code()),
+                    status.buffer_safe);
+            }
             return true;
         }
         default:

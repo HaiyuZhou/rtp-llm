@@ -40,6 +40,8 @@ class RemoteInputs:
     config: Dict[str, Any]
     owned_case_ids: Tuple[str, ...]
     owned_cases: Tuple[Dict[str, Any], ...]
+    profile_case_ids: Tuple[str, ...] = ()
+    profile_selection: Tuple[Dict[str, Any], ...] = ()
 
 
 def resolve_remote_runtime_inputs(
@@ -145,6 +147,29 @@ def load_remote_inputs(
     if len(set(case_ids)) != len(case_ids):
         raise ConfigurationError(f"AOne shard {shard_id} contains duplicate cases")
 
+    raw_profile_ids = selected.get("profile_case_ids", [])
+    if not isinstance(raw_profile_ids, list) or any(
+        not isinstance(item, str) or not item for item in raw_profile_ids
+    ):
+        raise ConfigurationError(
+            f"AOne shard {shard_id} profile_case_ids must be an array of non-empty strings"
+        )
+    if len(set(raw_profile_ids)) != len(raw_profile_ids):
+        raise ConfigurationError(
+            f"AOne shard {shard_id} contains duplicate profile_case_ids"
+        )
+    if not set(raw_profile_ids).issubset(set(case_ids)):
+        raise ConfigurationError(
+            f"AOne shard {shard_id} profile_case_ids must be a subset of owned cases"
+        )
+    raw_profile_selection = selected.get("profile_selection", [])
+    if not isinstance(raw_profile_selection, list) or any(
+        not isinstance(item, dict) for item in raw_profile_selection
+    ):
+        raise ConfigurationError(
+            f"AOne shard {shard_id} profile_selection must be an array of objects"
+        )
+
     combined = dict(config)
     combined["workload"] = workload
     run_id = ownership.get("run_id")
@@ -158,6 +183,8 @@ def load_remote_inputs(
         config=combined,
         owned_case_ids=tuple(case_ids),
         owned_cases=tuple(cases),
+        profile_case_ids=tuple(raw_profile_ids),
+        profile_selection=tuple(dict(item) for item in raw_profile_selection),
     )
 
 
@@ -173,7 +200,14 @@ def _default_executor(inputs: RemoteInputs):
         checkpoint_path=model["checkpoint"],
         model_type=model["type"],
     )
-    adapter = create_prefill_adapter(inputs.config, tokenizer)
+    shard_id = getattr(inputs, "shard_id", "shard")
+    adapter = create_prefill_adapter(
+        inputs.config,
+        tokenizer,
+        profile_case_ids=getattr(inputs, "profile_case_ids", ()),
+        profile_selection=getattr(inputs, "profile_selection", ()),
+        profile_session_id=f"inline-{shard_id}",
+    )
     executor = RemoteShardExecutor(
         session_factory=_default_session_factory, adapter=adapter
     )

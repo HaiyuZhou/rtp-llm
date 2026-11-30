@@ -311,6 +311,7 @@ def run_member(plan, *, source_config, descriptor, check_cancelled=lambda: None)
                 profiler_directory=log_dir,
                 run_context=descriptor,
                 health_check=lambda: check_member_health(handle, check_cancelled),
+                local_world_size=local_world_size,
             )
         if world_rank:
             exit_code = completion.wait() if completion is not None else 0

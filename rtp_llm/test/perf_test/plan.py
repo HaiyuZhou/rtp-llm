@@ -420,6 +420,14 @@ def build_execution_plan(
     grids = resolved.resolved_config["workload"].get("grids", ())
     if not (mode == "prefill" and grids):
         planned_cases.sort(key=lambda item: item.case_id)
+    if mode == "prefill" and action in ("run", "resume"):
+        from rtp_llm.test.perf_test.prefill.profile_selection import (
+            select_prefill_profile_cases,
+        )
+
+        select_prefill_profile_cases(
+            planned_cases, resolved.resolved_config["workload"].get("profiling")
+        )
 
     world_size = _world_size(resolved.resolved_config)
     if resource_planner is not None:

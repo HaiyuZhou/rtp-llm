@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import filecmp
 import json
 import os
 import re
 import stat
 import subprocess
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -21,7 +23,7 @@ from rtp_llm.test.perf_test.plan import AOneResourcePlan, ExecutionPlan
 _TARGET = re.compile(r"//(?P<package>[A-Za-z0-9_.\-/]+):(?P<name>[A-Za-z0-9_.-]+)\Z")
 _MAX_RESULT_BYTES = 64 * 1024 * 1024
 _MAX_ARCHIVE_MEMBERS = 4096
-_MAX_ARCHIVE_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+_MAX_ARCHIVE_UNCOMPRESSED_BYTES = 16 * 1024 * 1024 * 1024
 _MAX_COMPRESSION_RATIO = 1000.0
 
 
@@ -91,6 +93,7 @@ class BazelAOneIntegration:
         startup_args: Sequence[str] = (),
         common_args: Sequence[str] = (),
         testlogs_root: Optional[Union[str, Path]] = None,
+        artifact_root: Optional[Union[str, Path]] = None,
         process_env: Optional[Mapping[str, str]] = None,
         run_command: Callable[..., Any] = subprocess.run,
         popen_command: Callable[..., Any] = subprocess.Popen,
@@ -121,6 +124,9 @@ class BazelAOneIntegration:
         self._common_args = tuple(common_args)
         self._testlogs_root = Path(
             testlogs_root or self._workspace_root / "bazel-testlogs"
+        )
+        self._artifact_root = (
+            None if artifact_root is None else Path(artifact_root).resolve()
         )
         self._process_env = dict(os.environ if process_env is None else process_env)
         self._run_command = run_command
@@ -254,8 +260,149 @@ class BazelAOneIntegration:
         package, name = _target_parts(target)
         return self._testlogs_root / package / name / "test.outputs"
 
+    def _validated_artifact_target(self, relative_subpath: str, source: str) -> Path:
+        assert self._artifact_root is not None
+        subpath = PurePosixPath(relative_subpath)
+        if (
+            subpath.is_absolute()
+            or ".." in subpath.parts
+            or not subpath.parts
+            or subpath.parts[0] not in {"profiles", "traces"}
+        ):
+            raise ValueError(
+                f"unsafe shard artifact path in {source}: {relative_subpath}"
+            )
+        target = self._artifact_root.joinpath(*subpath.parts)
+        for parent in (target, *target.parents):
+            if parent == self._artifact_root.parent:
+                break
+            if parent.is_symlink():
+                raise ValueError(f"artifact destination symlink is forbidden: {target}")
+        if not target.resolve().is_relative_to(self._artifact_root):
+            raise ValueError(f"artifact path escapes run root: {target}")
+        return target
+
+    def _write_artifact_stream(
+        self,
+        relative_subpath: str,
+        src_stream: Any,
+        *,
+        max_bytes: int,
+        source: str,
+    ) -> int:
+        target = self._validated_artifact_target(relative_subpath, source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+        )
+        temp_path = Path(temp_name)
+        written = 0
+        try:
+            with os.fdopen(fd, "wb") as dst:
+                while True:
+                    chunk = src_stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise ValueError(
+                            f"AOne shard artifacts exceed uncompressed size limit: {source}"
+                        )
+                    dst.write(chunk)
+            if target.exists():
+                if not filecmp.cmp(temp_path, target, shallow=False):
+                    raise ValueError(f"conflicting collected shard artifact: {target}")
+                temp_path.unlink(missing_ok=True)
+                return written
+            os.replace(temp_path, target)
+            return written
+        except BaseException:
+            temp_path.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _record_artifact_error(
+        result: Optional[Mapping[str, Any]], message: str
+    ) -> Optional[Mapping[str, Any]]:
+        if result is None:
+            return None
+        updated = copy.deepcopy(dict(result))
+        diagnostics = updated.get("engine_diagnostics")
+        if not isinstance(diagnostics, dict):
+            diagnostics = {}
+            updated["engine_diagnostics"] = diagnostics
+        errors = diagnostics.get("collection_errors")
+        if not isinstance(errors, list):
+            errors = []
+            diagnostics["collection_errors"] = errors
+        errors.append(message)
+        return updated
+
+    def _collect_archive_artifacts(
+        self,
+        stream: zipfile.ZipFile,
+        members: Sequence[zipfile.ZipInfo],
+        archive: Path,
+        shard_id: str,
+    ) -> None:
+        if self._artifact_root is None:
+            return
+        prefix = f"perf_test_{shard_id}/"
+        allowed_prefixes = (prefix + "profiles/", prefix + "traces/")
+        total_written = 0
+        for info in members:
+            if info.is_dir():
+                continue
+            if not info.filename.startswith(allowed_prefixes):
+                continue
+            ratio = info.file_size / max(1, info.compress_size)
+            if ratio > self._max_compression_ratio:
+                raise ValueError(
+                    f"AOne shard artifact exceeds compression ratio limit: {archive}"
+                )
+            remaining = self._max_archive_uncompressed_bytes - total_written
+            if info.file_size > remaining:
+                raise ValueError(
+                    f"AOne shard artifacts exceed uncompressed size limit: {archive}"
+                )
+            with stream.open(info) as member_stream:
+                total_written += self._write_artifact_stream(
+                    info.filename[len(prefix) :],
+                    member_stream,
+                    max_bytes=remaining,
+                    source=str(archive),
+                )
+
+    def _collect_directory_artifacts(self, outputs: Path, shard_id: str) -> None:
+        if self._artifact_root is None:
+            return
+        shard_root = outputs / f"perf_test_{shard_id}"
+        if shard_root.is_symlink() or not shard_root.is_dir():
+            return
+        total_written = 0
+        for subtree in ("profiles", "traces"):
+            source_tree = shard_root / subtree
+            if source_tree.is_symlink():
+                raise ValueError(f"artifact symlink is forbidden: {source_tree}")
+            if not source_tree.is_dir():
+                continue
+            for path in sorted(source_tree.rglob("*")):
+                if path.is_symlink():
+                    raise ValueError(f"artifact symlink is forbidden: {path}")
+                if not path.is_file():
+                    continue
+                remaining = self._max_archive_uncompressed_bytes - total_written
+                relative = path.relative_to(shard_root).as_posix()
+                with path.open("rb") as src_stream:
+                    total_written += self._write_artifact_stream(
+                        relative,
+                        src_stream,
+                        max_bytes=remaining,
+                        source=str(path),
+                    )
+
     def _read_archive(
-        self, archive: Path, expected: str
+        self, archive: Path, expected: str, *, shard_id: Optional[str] = None
     ) -> Optional[Mapping[str, Any]]:
         try:
             with zipfile.ZipFile(archive) as stream:
@@ -264,35 +411,43 @@ class BazelAOneIntegration:
                     raise ValueError(
                         f"AOne outputs archive exceeds member limit: {archive}"
                     )
-                if (
-                    sum(info.file_size for info in members)
-                    > self._max_archive_uncompressed_bytes
-                ):
-                    raise ValueError(
-                        f"AOne outputs archive exceeds uncompressed size limit: {archive}"
-                    )
                 for info in members:
                     _safe_zip_member(info, archive)
                 matches = [info for info in members if info.filename == expected]
                 if not matches:
-                    return None
-                if len(matches) != 1:
+                    parsed: Optional[Mapping[str, Any]] = None
+                elif len(matches) != 1:
                     raise ValueError(
                         f"ambiguous AOne shard result in {archive}: {expected}"
                     )
-                result = matches[0]
-                if result.file_size > self._max_result_bytes:
-                    raise ValueError(f"AOne shard result exceeds size limit: {archive}")
-                ratio = result.file_size / max(1, result.compress_size)
-                if ratio > self._max_compression_ratio:
-                    raise ValueError(
-                        f"AOne shard result exceeds compression ratio limit: {archive}"
-                    )
-                with stream.open(result) as result_stream:
-                    value = result_stream.read(self._max_result_bytes + 1)
-                if len(value) > self._max_result_bytes:
-                    raise ValueError(f"AOne shard result exceeds size limit: {archive}")
-                return _load_json_bytes(value, str(archive))
+                else:
+                    result = matches[0]
+                    if result.file_size > self._max_result_bytes:
+                        raise ValueError(
+                            f"AOne shard result exceeds size limit: {archive}"
+                        )
+                    ratio = result.file_size / max(1, result.compress_size)
+                    if ratio > self._max_compression_ratio:
+                        raise ValueError(
+                            f"AOne shard result exceeds compression ratio limit: {archive}"
+                        )
+                    with stream.open(result) as result_stream:
+                        value = result_stream.read(self._max_result_bytes + 1)
+                    if len(value) > self._max_result_bytes:
+                        raise ValueError(
+                            f"AOne shard result exceeds size limit: {archive}"
+                        )
+                    parsed = _load_json_bytes(value, str(archive))
+                if shard_id is not None:
+                    try:
+                        self._collect_archive_artifacts(
+                            stream, members, archive, shard_id
+                        )
+                    except Exception as error:
+                        parsed = self._record_artifact_error(
+                            parsed, f"profile artifact collection failed: {error}"
+                        )
+                return parsed
         except zipfile.BadZipFile as error:
             raise ValueError(f"invalid Bazel outputs archive: {archive}") from error
 
@@ -305,11 +460,15 @@ class BazelAOneIntegration:
         relative = f"perf_test_{shard_id}/shard_result.json"
         archive = outputs / "outputs.zip"
         if archive.is_file():
-            result = self._read_archive(archive, relative)
+            result = self._read_archive(archive, relative, shard_id=shard_id)
             result = result if result is not None else self._missing_result(shard_id)
             return self._with_test_outcome(result)
         result = outputs / relative
         if not result.is_file():
+            try:
+                self._collect_directory_artifacts(outputs, shard_id)
+            except Exception:
+                pass
             return self._missing_result(shard_id)
         try:
             if result.stat().st_size > self._max_result_bytes:
@@ -322,7 +481,14 @@ class BazelAOneIntegration:
             ) from error
         if len(value) > self._max_result_bytes:
             raise ValueError(f"AOne shard result exceeds size limit: {result}")
-        return self._with_test_outcome(_load_json_bytes(value, str(result)))
+        parsed: Optional[Mapping[str, Any]] = _load_json_bytes(value, str(result))
+        try:
+            self._collect_directory_artifacts(outputs, shard_id)
+        except Exception as error:
+            parsed = self._record_artifact_error(
+                parsed, f"profile artifact collection failed: {error}"
+            )
+        return self._with_test_outcome(parsed)
 
     def _with_test_outcome(
         self, result: Optional[Mapping[str, Any]]
@@ -381,6 +547,7 @@ def create_default_aone_executor(
                 max_parallel=resource.max_parallel,
                 startup_args=startup_args,
                 common_args=common_args,
+                artifact_root=plan.result_directory,
             )
         return integration
 

@@ -264,11 +264,27 @@ class LogarithmicRequestBatchesConfig:
     cache_hit_ratios: Tuple[float, ...] = (0, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99)
 
 
+DEFAULT_NORMALIZED_GRID_POSITIONS: Tuple[float, ...] = (0.2, 0.5, 0.8)
+PREFILL_INPUT_SCALES = frozenset({"quantile", "log", "linear"})
+
+
+@dataclass(frozen=True)
+class PrefillNormalizedGridConfig:
+    input_positions: Tuple[float, ...] = ()
+    cache_hit_ratios: Tuple[float, ...] = ()
+    points: Tuple[Tuple[float, float], ...] = ()
+    batch_sizes: Tuple[int, ...] = ()
+    input_scale: str = "quantile"
+
+
 @dataclass(frozen=True)
 class PrefillProfilingConfig:
     backend: str = "kineto"
     trace_timeout_seconds: float = 120.0
     nsys_path: Optional[str] = None
+    enable_all_ranks: bool = False
+    normalized_grid: Optional[PrefillNormalizedGridConfig] = None
+    case_ids: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -703,6 +719,175 @@ def _parse_traffic_request_batches(value: Any) -> TrafficRequestBatchesConfig:
     )
 
 
+def _unit_float(path: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{path}: expected a finite number in [0, 1]")
+    parsed = float(value)
+    if not math.isfinite(parsed) or not 0.0 <= parsed <= 1.0:
+        raise ConfigError(f"{path}: expected a finite number in [0, 1]")
+    return parsed
+
+
+def _unit_float_tuple(path: str, value: Any) -> Tuple[float, ...]:
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"{path}: expected a non-empty array of numbers in [0, 1]")
+    parsed = tuple(
+        _unit_float(f"{path}[{index}]", item) for index, item in enumerate(value)
+    )
+    if len(set(parsed)) != len(parsed):
+        raise ConfigError(f"{path}: values must be unique")
+    return parsed
+
+
+def _parse_prefill_normalized_grid(value: Any) -> PrefillNormalizedGridConfig:
+    path = "workload.profiling.normalized_grid"
+    raw = _object(path, value)
+    _reject_unknown(
+        path,
+        raw,
+        {
+            "input_positions",
+            "cache_hit_ratios",
+            "points",
+            "batch_sizes",
+            "input_scale",
+        },
+    )
+    raw_input_positions = raw.get("input_positions")
+    raw_cache_hit_ratios = raw.get("cache_hit_ratios")
+    raw_points = raw.get("points")
+    has_axes = bool(raw_input_positions) or bool(raw_cache_hit_ratios)
+    has_points = bool(raw_points)
+    if raw_points is not None and not isinstance(raw_points, list):
+        raise ConfigError(
+            f"{path}.points: expected an array of [input_pos, hit_ratio] pairs"
+        )
+    if raw_input_positions is not None and not isinstance(raw_input_positions, list):
+        raise ConfigError(
+            f"{path}.input_positions: expected an array of numbers in [0, 1]"
+        )
+    if raw_cache_hit_ratios is not None and not isinstance(raw_cache_hit_ratios, list):
+        raise ConfigError(
+            f"{path}.cache_hit_ratios: expected an array of numbers in [0, 1]"
+        )
+    if has_axes and has_points:
+        raise ConfigError(
+            f"{path}: points conflicts with input_positions/cache_hit_ratios"
+        )
+    points: Tuple[Tuple[float, float], ...] = ()
+    input_positions: Tuple[float, ...] = ()
+    cache_hit_ratios: Tuple[float, ...] = ()
+    if has_points:
+        parsed_points = []
+        for index, item in enumerate(raw_points):
+            point_path = f"{path}.points[{index}]"
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ConfigError(
+                    f"{point_path}: expected a 2-element [input_pos, cache_hit_ratio] array"
+                )
+            parsed_points.append(
+                (
+                    _unit_float(f"{point_path}[0]", item[0]),
+                    _unit_float(f"{point_path}[1]", item[1]),
+                )
+            )
+        if len(set(parsed_points)) != len(parsed_points):
+            raise ConfigError(f"{path}.points: points must be unique")
+        points = tuple(parsed_points)
+    elif has_axes:
+        if not raw_input_positions or not raw_cache_hit_ratios:
+            raise ConfigError(
+                f"{path}: input_positions and cache_hit_ratios must both be non-empty"
+            )
+        input_positions = _unit_float_tuple(
+            f"{path}.input_positions", raw_input_positions
+        )
+        cache_hit_ratios = _unit_float_tuple(
+            f"{path}.cache_hit_ratios", raw_cache_hit_ratios
+        )
+    else:
+        if "points" in raw or "input_positions" in raw or "cache_hit_ratios" in raw:
+            raise ConfigError(
+                f"{path}: specify non-empty input_positions/cache_hit_ratios or points"
+            )
+        input_positions = DEFAULT_NORMALIZED_GRID_POSITIONS
+        cache_hit_ratios = DEFAULT_NORMALIZED_GRID_POSITIONS
+
+    batch_sizes = (
+        ()
+        if raw.get("batch_sizes") in (None, [])
+        else _int_tuple(f"{path}.batch_sizes", raw["batch_sizes"])
+    )
+    if len(set(batch_sizes)) != len(batch_sizes):
+        raise ConfigError(f"{path}.batch_sizes: values must be unique")
+    input_scale = raw.get("input_scale", "quantile")
+    if not isinstance(input_scale, str) or input_scale not in PREFILL_INPUT_SCALES:
+        choices = ", ".join(sorted(PREFILL_INPUT_SCALES))
+        raise ConfigError(f"{path}.input_scale: expected one of: {choices}")
+    return PrefillNormalizedGridConfig(
+        input_positions=input_positions,
+        cache_hit_ratios=cache_hit_ratios,
+        points=points,
+        batch_sizes=batch_sizes,
+        input_scale=input_scale,
+    )
+
+
+def _parse_prefill_profiling(value: Any) -> PrefillProfilingConfig:
+    path = "workload.profiling"
+    profiling = _object(path, value)
+    _reject_unknown(
+        path,
+        profiling,
+        {
+            "backend",
+            "trace_timeout_seconds",
+            "nsys_path",
+            "enable_all_ranks",
+            "normalized_grid",
+            "case_ids",
+        },
+    )
+    backend = profiling.get("backend", "kineto")
+    if backend not in ("kineto", "nsys"):
+        raise ConfigError(f"{path}.backend: expected kineto or nsys")
+    raw_grid = profiling.get("normalized_grid")
+    normalized_grid = (
+        None if raw_grid is None else _parse_prefill_normalized_grid(raw_grid)
+    )
+    raw_case_ids = profiling.get("case_ids", [])
+    if not isinstance(raw_case_ids, list):
+        raise ConfigError(f"{path}.case_ids: expected an array of non-empty strings")
+    case_ids = tuple(
+        _non_empty_string(f"{path}.case_ids[{index}]", item)
+        for index, item in enumerate(raw_case_ids)
+    )
+    if len(set(case_ids)) != len(case_ids):
+        raise ConfigError(f"{path}.case_ids: values must be unique")
+    if (normalized_grid is not None or case_ids) and backend != "kineto":
+        raise ConfigError(
+            f"{path}.backend: inline prefill profiling requires backend='kineto'"
+        )
+    return PrefillProfilingConfig(
+        backend=backend,
+        trace_timeout_seconds=_positive_number(
+            f"{path}.trace_timeout_seconds",
+            profiling.get("trace_timeout_seconds", 120.0),
+        ),
+        nsys_path=(
+            None
+            if profiling.get("nsys_path") is None
+            else _non_empty_string(f"{path}.nsys_path", profiling["nsys_path"])
+        ),
+        enable_all_ranks=_boolean(
+            f"{path}.enable_all_ranks",
+            profiling.get("enable_all_ranks", False),
+        ),
+        normalized_grid=normalized_grid,
+        case_ids=case_ids,
+    )
+
+
 def _parse_prefill_workload(raw: Mapping[str, Any]) -> PrefillWorkloadConfig:
     shared_fields = {
         "kind",
@@ -748,35 +933,13 @@ def _parse_prefill_workload(raw: Mapping[str, Any]) -> PrefillWorkloadConfig:
     transport = raw.get("transport", DEFAULT_PREFILL_TRANSPORT)
     if transport not in ("http_text", "dashsc_input_ids"):
         raise ConfigError("workload.transport: expected http_text or dashsc_input_ids")
-    profiling = _object("workload.profiling", raw.get("profiling", {}))
-    _reject_unknown(
-        "workload.profiling",
-        profiling,
-        {"backend", "trace_timeout_seconds", "nsys_path"},
-    )
-    backend = profiling.get("backend", "kineto")
-    if backend not in ("kineto", "nsys"):
-        raise ConfigError("workload.profiling.backend: expected kineto or nsys")
     settings = dict(
         transport=transport,
         request_timeout_seconds=_positive_number(
             "workload.request_timeout_seconds",
             raw.get("request_timeout_seconds", DEFAULT_PREFILL_REQUEST_TIMEOUT_SECONDS),
         ),
-        profiling=PrefillProfilingConfig(
-            backend=backend,
-            trace_timeout_seconds=_positive_number(
-                "workload.profiling.trace_timeout_seconds",
-                profiling.get("trace_timeout_seconds", 120.0),
-            ),
-            nsys_path=(
-                None
-                if profiling.get("nsys_path") is None
-                else _non_empty_string(
-                    "workload.profiling.nsys_path", profiling["nsys_path"]
-                )
-            ),
-        ),
+        profiling=_parse_prefill_profiling(raw.get("profiling", {})),
         probe_block_size=(
             None
             if "probe_block_size" not in raw
@@ -1337,5 +1500,14 @@ def parse_config(
         and config.model.topology.dp != 1
     ):
         raise ConfigError("workload.profiling: decode profiling requires DP=1")
+    if (
+        isinstance(config.workload, PrefillWorkloadConfig)
+        and (
+            config.workload.profiling.normalized_grid is not None
+            or bool(config.workload.profiling.case_ids)
+        )
+        and config.model.topology.dp != 1
+    ):
+        raise ConfigError("workload.profiling: prefill inline profiling requires DP=1")
 
     return config

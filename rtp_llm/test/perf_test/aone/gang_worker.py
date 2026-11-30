@@ -1096,6 +1096,7 @@ def _default_prefill_master_executor(
         profiler_directory=Path(handle.log_dir),
         run_context=context.gang_plan,
         health_check=lambda: _check_handle_health(handle, check_cancelled),
+        local_world_size=context.local_world_size,
     )
     return EXIT_SUCCESS if result.state.value == "completed" else 1
 

@@ -95,9 +95,9 @@ def execute_master_prefill(
     run_context=None,
     model_paths: Optional[Mapping[str, Any]] = None,
     health_check=lambda: None,
+    local_world_size: Optional[int] = None,
 ):
     """Run the shared prefill measurement against a caller-owned rank group."""
-    del profiler_directory
     root = Path(plan.result_directory)
     run_id, store, manifest = begin_master_run(
         root, plan, source_config=source_config, run_context=run_context
@@ -105,6 +105,7 @@ def execute_master_prefill(
     config = thaw(plan.resolved_config)
     workload = config["workload"]
     model = config["model"]
+    topology = model["topology"]
     tokenizer_model = model if model_paths is None else model_paths
     session = None
     try:
@@ -117,7 +118,7 @@ def execute_master_prefill(
         )
         session = ExternalPrefillSession(
             endpoint,
-            topology=dict(model["topology"]),
+            topology=dict(topology),
             transport=workload.get("transport", DEFAULT_PREFILL_TRANSPORT),
             health_check=health_check,
             server_log_path=server_log_path,
@@ -125,7 +126,22 @@ def execute_master_prefill(
                 "request_timeout_seconds", DEFAULT_PREFILL_REQUEST_TIMEOUT_SECONDS
             ),
         )
-        adapter = create_prefill_adapter(config, tokenizer)
+        local_tp_ranks = min(
+            int(topology["tp"]),
+            (
+                int(local_world_size)
+                if local_world_size is not None
+                else int(topology["tp"])
+            ),
+        )
+        adapter = create_prefill_adapter(
+            config,
+            tokenizer,
+            profiler_directory=(
+                None if profiler_directory is None else Path(profiler_directory)
+            ),
+            local_tp_ranks=local_tp_ranks,
+        )
         result = adapter(ModeExecutionContext(plan=plan, session=session, store=store))
         finalize_prefill_run(
             root,

@@ -204,7 +204,8 @@ def copy_package_with_lock(package_name, cache_dir):
 
 def modify_bazel_wrapper_pythonpath(wrapper_path):
     """
-    Modify Bazel-generated wrapper to inject _JIT_CACHE_PATHS at the beginning of PYTHONPATH.
+    Modify Bazel-generated wrapper to prune bare pip_* repository roots and
+    inject _JIT_CACHE_PATHS at the beginning of PYTHONPATH.
 
     Args:
         wrapper_path: Path to the Bazel-generated wrapper file
@@ -226,12 +227,22 @@ def modify_bazel_wrapper_pythonpath(wrapper_path):
 
         # Create injection code to insert before line 479
         injection_lines = [
+            "  # Drop bare pip_* repository roots (every pip wheel's modules live\n",
+            "  # under pip_*/site-packages). Bazel's GetRepositoriesImports adds\n",
+            "  # one empty root per pip repo, nearly doubling PYTHONPATH and\n",
+            "  # pushing deep remote runfiles paths past MAX_ARG_STRLEN (128 KiB).\n",
+            "  python_path = os.pathsep.join(\n",
+            "      p for p in python_path.split(os.pathsep)\n",
+            "      if p and not os.path.basename(p.rstrip(os.sep)).startswith('pip_')\n",
+            "  )\n",
             "  # Inject _JIT_CACHE_PATHS at the beginning of PYTHONPATH\n",
             "  jit_cache_paths = os.environ.get('_JIT_CACHE_PATHS', '')\n",
             "  if jit_cache_paths:\n",
             "    jit_cache_entries = jit_cache_paths.split(os.pathsep)\n",
             "    # Prepend cache paths to the beginning of python_path\n",
-            "    python_path = os.pathsep.join(jit_cache_entries) + os.pathsep + python_path\n",
+            "    python_path = os.pathsep.join(\n",
+            "        jit_cache_entries + ([python_path] if python_path else [])\n",
+            "    )\n",
         ]
 
         # Insert the code before the target line
@@ -396,9 +407,7 @@ def setup_jit_cache(cache_dir=None, packages=None):
     # scope 的 flashinfer 工作区。树是跨 UID 共享的：邻居 scope 可能不可读或
     # 整树在扫描中被删，glob 有守卫。
     try:
-        v2_scopes = sorted(
-            Path("/tmp/rtp-llm/.jit_cache/v2").glob("*/flashinfer")
-        )
+        v2_scopes = sorted(Path("/tmp/rtp-llm/.jit_cache/v2").glob("*/flashinfer"))
     except OSError:
         v2_scopes = []
     for scope_workspace in v2_scopes:

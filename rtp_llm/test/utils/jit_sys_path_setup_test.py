@@ -88,6 +88,75 @@ class FlashinferCacheTest(unittest.TestCase):
             paths.append(cached_site)
         self.assertNotEqual(*paths)
 
+    def test_wrapper_prunes_bare_pip_roots_and_prepends_jit_cache_paths(self):
+        wrapper = self.root / "shard_0000"
+        wrapper.write_text(
+            "import os\n"
+            "def main():\n"
+            "  new_env = {}\n"
+            "  python_path = os.pathsep.join([\n"
+            "      '/work/shard.runfiles',\n"
+            "      '/work/shard.runfiles/pip_gpu_cuda13_torch_torch/site-packages',\n"
+            "      '/work/shard.runfiles/pip_gpu_cuda13_torch_flashinfer_python/site-packages',\n"
+            "      '/work/shard.runfiles/rtp_llm',\n"
+            "      '/work/shard.runfiles/rtp_llm/rtp_llm/aios/kmonitor/python_client',\n"
+            "      '/work/shard.runfiles/pip_gpu_cuda13_torch_torch',\n"
+            "      '/work/shard.runfiles/pip_gpu_cuda13_torch_flashinfer_python/',\n"
+            "  ])\n"
+            "  new_env['PYTHONPATH'] = python_path\n"
+            "  return new_env['PYTHONPATH']\n"
+        )
+        self.assertTrue(setup.modify_bazel_wrapper_pythonpath(str(wrapper)))
+
+        namespace = {}
+        exec(compile(wrapper.read_text(), str(wrapper), "exec"), namespace)
+        jit_paths = "/cache/flashinfer/site-packages:/cache/torch/site-packages"
+        with patch.dict(os.environ, {"_JIT_CACHE_PATHS": jit_paths}):
+            result = namespace["main"]().split(os.pathsep)
+
+        self.assertEqual(
+            result,
+            [
+                "/cache/flashinfer/site-packages",
+                "/cache/torch/site-packages",
+                "/work/shard.runfiles",
+                "/work/shard.runfiles/pip_gpu_cuda13_torch_torch/site-packages",
+                "/work/shard.runfiles/pip_gpu_cuda13_torch_flashinfer_python/site-packages",
+                "/work/shard.runfiles/rtp_llm",
+                "/work/shard.runfiles/rtp_llm/rtp_llm/aios/kmonitor/python_client",
+            ],
+        )
+
+    def test_wrapper_pruning_works_without_jit_cache_paths(self):
+        wrapper = self.root / "shard_no_jit"
+        wrapper.write_text(
+            "import os\n"
+            "def main():\n"
+            "  new_env = {}\n"
+            "  python_path = os.pathsep.join([\n"
+            "      '/work/shard.runfiles/pip_gpu_cuda13_torch_torch/site-packages',\n"
+            "      '/work/shard.runfiles/pip_gpu_cuda13_torch_torch',\n"
+            "      '/work/shard.runfiles/rtp_llm',\n"
+            "  ])\n"
+            "  new_env['PYTHONPATH'] = python_path\n"
+            "  return new_env['PYTHONPATH']\n"
+        )
+        self.assertTrue(setup.modify_bazel_wrapper_pythonpath(str(wrapper)))
+
+        namespace = {}
+        exec(compile(wrapper.read_text(), str(wrapper), "exec"), namespace)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("_JIT_CACHE_PATHS", None)
+            result = namespace["main"]().split(os.pathsep)
+
+        self.assertEqual(
+            result,
+            [
+                "/work/shard.runfiles/pip_gpu_cuda13_torch_torch/site-packages",
+                "/work/shard.runfiles/rtp_llm",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

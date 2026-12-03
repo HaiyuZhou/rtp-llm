@@ -1097,6 +1097,7 @@ class ModelConfig:
     linear_attention_config: LinearAttentionConfig
     local_extra_data_path: str
     logit_scale: float
+    final_logit_softcapping: float
     lora_infos: dict[str, str]
     max_seq_len: int
     mm_model_config: MMModelConfig

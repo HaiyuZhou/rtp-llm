@@ -11,6 +11,47 @@ import tempfile
 from typing import Any, Dict, Iterator, List, Optional, Union
 
 
+def _install_transformers_v5_mistral_regex_fix() -> None:
+    """Workaround for transformers 5.2.0 bug in TokenizersBackend.__init__.
+
+    TokenizersBackend.__init__ invokes:
+        self._patch_mistral_regex(..., fix_mistral_regex=kwargs.get("fix_mistral_regex"), **kwargs)
+    When tokenizer_config.json explicitly sets ``fix_mistral_regex`` (e.g. ``false``
+    in Inkling-2-Mini) and vocab_size > 100000, ``fix_mistral_regex`` remains in
+    ``kwargs`` and raises ``TypeError: got multiple values for keyword argument
+    'fix_mistral_regex'``.
+    """
+    try:
+        from transformers.tokenization_utils_tokenizers import TokenizersBackend
+    except ImportError:
+        return
+    if getattr(TokenizersBackend.__init__, "_rtp_mistral_regex_patched", False):
+        return
+    orig_init = TokenizersBackend.__init__
+
+    @functools.wraps(orig_init)
+    def _patched_init(self, *args, **kwargs):
+        if "fix_mistral_regex" not in kwargs:
+            return orig_init(self, *args, **kwargs)
+        flag_val = kwargs.pop("fix_mistral_regex")
+        orig_patch = self._patch_mistral_regex
+
+        def _forward_patch(*p_args, **p_kwargs):
+            p_kwargs["fix_mistral_regex"] = flag_val
+            return orig_patch(*p_args, **p_kwargs)
+
+        self._patch_mistral_regex = _forward_patch
+        try:
+            orig_init(self, *args, **kwargs)
+        finally:
+            if self.__dict__.get("_patch_mistral_regex") is _forward_patch:
+                del self.__dict__["_patch_mistral_regex"]
+        self.init_kwargs["fix_mistral_regex"] = flag_val
+
+    _patched_init._rtp_mistral_regex_patched = True
+    TokenizersBackend.__init__ = _patched_init
+
+
 def _purge_dynamic_modules() -> None:
     """Drop every cached ``transformers_modules.*`` module from ``sys.modules``.
 
@@ -161,6 +202,8 @@ class BaseTokenizer:
 
     def init_tokenizer(self, tokenizer_path: str, config_json: Dict[str, Any]):
         from transformers import AutoTokenizer
+
+        _install_transformers_v5_mistral_regex_fix()
 
         tokenizer_json_path = os.path.join(tokenizer_path, "tokenizer.json")
         tokenizer_obj = None

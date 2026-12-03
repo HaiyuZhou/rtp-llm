@@ -1297,6 +1297,10 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden) {
             }
         }
     }
+    if (description_.final_logit_softcapping > 0.0) {
+        const double cap = description_.final_logit_softcapping;
+        logits           = cap * torch::tanh(logits / cap);
+    }
     return logits;
 }
 

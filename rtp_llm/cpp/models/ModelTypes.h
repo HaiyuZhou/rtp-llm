@@ -49,6 +49,7 @@ struct GptModelDescription {
     // description produced by Executor::genModelDescription so every model
     // construction path receives the same fail-closed eligibility inputs.
     MoeConfig moe_runtime_config;
+    double    final_logit_softcapping = 0.0;
 };
 
 enum class MtpIndexerRole : int32_t {

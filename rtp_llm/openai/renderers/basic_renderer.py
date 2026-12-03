@@ -5,6 +5,7 @@ from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
 import jinja2
+import jinja2.ext
 from jinja2.exceptions import TemplateError
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from packaging import version
@@ -161,10 +162,31 @@ class BasicRenderer(CustomChatRenderer):
         def raise_exception(message):
             raise TemplateError(message)
 
+        class _GenerationBlockExtension(jinja2.ext.Extension):
+            """Support HuggingFace's {% generation %}...{% endgeneration %} tag."""
+
+            tags = {"generation"}
+
+            def parse(self, parser):
+                lineno = next(parser.stream).lineno
+                body = parser.parse_statements(
+                    ["name:endgeneration"], drop_needle=True
+                )
+                return jinja2.nodes.CallBlock(
+                    self.call_method("_render_generation"), [], [], body
+                ).set_lineno(lineno)
+
+            def _render_generation(self, caller):
+                return caller()
+
         jinja_env = ImmutableSandboxedEnvironment(
             trim_blocks=True,
             lstrip_blocks=True,
-            extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"],
+            extensions=[
+                "jinja2.ext.do",
+                "jinja2.ext.loopcontrols",
+                _GenerationBlockExtension,
+            ],
         )
         jinja_env.globals["raise_exception"] = raise_exception
         return jinja_env.from_string(chat_template)

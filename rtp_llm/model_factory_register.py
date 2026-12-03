@@ -356,6 +356,21 @@ def _register_builtin_lazy_models() -> None:
         ["KimiLinearForCausalLM"],
     )
     register_lazy_model(
+        "inkling2",
+        "rtp_llm.models.inkling2.inkling2",
+        ["Inkling2ForConditionalGeneration"],
+    )
+    register_lazy_model(
+        "inkling2_loop",
+        "rtp_llm.models.inkling2.inkling2",
+        ["Inkling2LoopForConditionalGeneration"],
+    )
+    register_lazy_model(
+        "inkling2_dspark",
+        "rtp_llm.models.inkling2.dspark",
+        ["Inkling2DSparkModel"],
+    )
+    register_lazy_model(
         "gpt_bigcode", "rtp_llm.models.starcoder", ["GPTBigCodeForCausalLM"]
     )
     register_lazy_model("wizardcoder", "rtp_llm.models.starcoder")

@@ -167,6 +167,12 @@ class ModelConfig(CppModelConfig):
         "is_mtp",
         "is_deepseek_v41",
         "deepseek_v41_config",
+        "inkling2_text_config",
+        "inkling2_vision_config",
+        "inkling2_dspark_config",
+        "inkling2_quant_info",
+        "inkling2_raw_config",
+        "inkling2_layer_expert_formats",
         "dspark_noise_token_id",
         "dspark_target_layer_ids",
         "dspark_markov_rank",
@@ -231,6 +237,7 @@ class ModelConfig(CppModelConfig):
         "pre_seq_len",
         "use_kvcache",
         "logit_scale",
+        "final_logit_softcapping",
         "qk_norm",
         "expert_num",
         "moe_n_group",
@@ -774,6 +781,12 @@ class ModelConfig(CppModelConfig):
         self.is_mtp: bool = False
         self.is_deepseek_v41: bool = False
         self.deepseek_v41_config = None
+        self.inkling2_text_config = None
+        self.inkling2_vision_config = None
+        self.inkling2_dspark_config = None
+        self.inkling2_quant_info = None
+        self.inkling2_raw_config = None
+        self.inkling2_layer_expert_formats = {}
         # DSpARK draft checkpoint metadata. Runtime proposal width comes only
         # from sp_config.gen_num_per_cycle.
         self.dspark_noise_token_id: Optional[int] = None
@@ -934,10 +947,16 @@ class ModelConfig(CppModelConfig):
             self.quantization or ""
         ).upper() == "W8A8_INT8_PER_CHANNEL"
 
-        # Load quant_config. An explicit online W8A8 request is intentionally
-        # handled before the legacy checkpoint-first path: it may reuse a W8A8
-        # checkpoint, but it must never silently turn into another scheme.
-        quant_config = QuantizationConfig.load_from_ckpt(self.ckpt_path)
+        # Inkling2 manages mixed NVFP4/MXFP8/BF16 routed-expert quantization per layer
+        # via Inkling2QuantInfo (hf_quant_config.json); its config.json carries a minimal
+        # modelopt marker without flat group_size/with_input_scale fields.
+        if self.model_type in ("inkling2", "inkling2_loop", "inkling2_dspark"):
+            quant_config = None
+        else:
+            # Load quant_config. An explicit online W8A8 request is intentionally
+            # handled before the legacy checkpoint-first path: it may reuse a W8A8
+            # checkpoint, but it must never silently turn into another scheme.
+            quant_config = QuantizationConfig.load_from_ckpt(self.ckpt_path)
         if explicit_online_w8a8:
             if quant_config is None:
                 # Qwen3.5 and Qwen3.6 share RTP-LLM's qwen35_moe model
